@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tab Sleeper",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "description": "Keeps Brave's memory in check: caps how many tabs stay loaded and puts old tabs to sleep when system memory runs low.",
   "minimum_chrome_version": "121",
   "permissions": ["tabs", "storage", "alarms", "system.memory", "scripting"],

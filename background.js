@@ -1,12 +1,14 @@
-// Tab Sleeper: puts Brave tabs to sleep (Chromium's native tab discard) by two rules.
-//  1. Tab limit: at most `maxLoadedTabs` web tabs stay loaded; the least recently
-//     used ones sleep first, once they've been idle for `minIdleSeconds`.
-//  2. Memory floor: when the system's available memory drops below `memoryFloorGB`,
-//     sleep tabs oldest-first until it's back above the floor (+0.5 GB headroom).
-// Never sleeps: the visible tab of each window, tabs playing audio, pinned tabs
-// (optional), tabs with typed-but-unsent text (optional), sites on the never list,
+// Tab Sleeper: puts Brave tabs to sleep (Chromium's native tab discard), least
+// recently used first, by three rules.
+//  1. Tab limit: at most `maxLoadedTabs` web tabs stay loaded (respects grace periods).
+//  2. Low memory: below `softFloorGB` available, sleep tabs past their grace period.
+//  3. Emergency: below `memoryFloorGB`, ignore grace periods.
+// Rules 2 and 3 may also sleep the visible tab of a window you're not using. Chromium
+// won't discard a visible tab, so a tiny stand-in page (sleep.html) is shown in that
+// window first; focusing the window brings the real tab back.
+// Never sleeps: the visible tab of the last window you used, tabs playing audio, pinned
+// tabs (optional), tabs with typed-but-unsent text (optional), sites on the never list,
 // and tabs marked "not auto-discardable" in brave://discards.
-// A sleeping tab stays in the tab bar and reloads when clicked.
 
 import { DEFAULTS } from './defaults.js';
 
@@ -14,6 +16,8 @@ const GiB = 1024 ** 3;
 const HEADROOM = 0.5 * GiB;
 const PROBE_TIMEOUT_MS = 1500;
 const SETTLE_MS = 1500; // let freed memory show up before re-measuring
+
+const SLEEP_PAGE = chrome.runtime.getURL('sleep.html');
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,7 +40,7 @@ function onNeverList(url, list) {
 }
 
 function isProtected(t, s) {
-  return t.active || t.audible || t.autoDiscardable === false ||
+  return t.audible || t.autoDiscardable === false ||
     (s.protectPinned && t.pinned) || onNeverList(t.url, s.neverSleep);
 }
 
@@ -53,10 +57,106 @@ async function hasUnsavedText(tabId) {
 async function trySleep(tab, s) {
   if (s.protectForms && await hasUnsavedText(tab.id)) return false;
   try {
-    return !!(await chrome.tabs.discard(tab.id));
+    // The list may be seconds old: skip tabs that changed since.
+    const now = await chrome.tabs.get(tab.id);
+    if (now.discarded || now.active !== tab.active || now.url !== tab.url || isProtected(now, s)) return false;
+    return now.active ? await sleepVisible(now) : !!(await chrome.tabs.discard(now.id));
   } catch {
     return false; // tab closed or already gone
   }
+}
+
+// --- Sleeping a window's visible tab ---
+
+const isStandIn = (t) => (t.url || t.pendingUrl || '').startsWith(SLEEP_PAGE);
+
+// Never focuses the window, so it can't pull the user to another desktop.
+async function sleepVisible(tab) {
+  if (await inUse(tab.windowId)) return false;
+  const hash = new URLSearchParams({ url: tab.url, title: tab.title || '' });
+  const standIn = await chrome.tabs.create({
+    windowId: tab.windowId, index: tab.index + 1, active: true, url: `${SLEEP_PAGE}#${hash}`,
+  });
+  let ok = false;
+  try {
+    await wait(300); // let the real tab become hidden
+    if (!(await inUse(tab.windowId))) ok = !!(await chrome.tabs.discard(tab.id));
+  } catch { /* undone below */ }
+  if (!ok || await inUse(tab.windowId)) await wakeWindow(tab.windowId);
+  return ok;
+}
+
+// Puts the real tab back in front and removes the stand-in. Works from the stand-in's
+// own URL, so it also works after a browser restart.
+const waking = new Map();
+function wakeWindow(windowId) {
+  if (!waking.has(windowId)) {
+    waking.set(windowId, doWake(windowId).catch((e) => console.warn('Tab Sleeper wake:', e))
+      .finally(() => waking.delete(windowId)));
+  }
+  return waking.get(windowId);
+}
+async function doWake(windowId) {
+  const tabs = await chrome.tabs.query({ windowId });
+  for (const p of tabs.filter(isStandIn)) {
+    if (p.active) {
+      const url = new URLSearchParams(new URL(p.url || p.pendingUrl).hash.slice(1)).get('url');
+      const same = (t) => t && !isStandIn(t) && (t.url || t.pendingUrl) === url;
+      const before = tabs.find((t) => t.index === p.index - 1);
+      const real = same(before) ? before : tabs.find(same);
+      if (!real) { // the real tab is gone: turn the stand-in into it
+        if (/^(https?|file):/.test(url || '')) await chrome.tabs.update(p.id, { url });
+        continue;
+      }
+      await chrome.tabs.update(real.id, { active: true });
+      // Showing a discarded tab normally reloads it, but not always on Wayland.
+      await wait(200);
+      const [shown] = await chrome.tabs.query({ windowId, active: true });
+      if (shown?.discarded) await chrome.tabs.reload(shown.id);
+    }
+    await chrome.tabs.remove(p.id);
+  }
+}
+
+// --- Which window was used when (kept in session storage; the worker can be stopped) ---
+
+let focusQueue = Promise.resolve();
+function noteFocus(windowId) {
+  focusQueue = focusQueue.then(async () => {
+    const { lastWin, winUsed = {} } = await chrome.storage.session.get(['lastWin', 'winUsed']);
+    const now = Date.now();
+    if (lastWin !== undefined) winUsed[lastWin] = now; // in use until this moment
+    const next = windowId === chrome.windows.WINDOW_ID_NONE ? lastWin : windowId;
+    if (next !== undefined) {
+      winUsed[next] = now;
+      await chrome.storage.session.set({ lastWin: next, winUsed });
+    }
+  }).catch((e) => console.warn('Tab Sleeper focus:', e));
+  return focusQueue;
+}
+
+async function inUse(windowId) {
+  await focusQueue;
+  const { lastWin } = await chrome.storage.session.get('lastWin');
+  return windowId === lastWin || (await chrome.windows.get(windowId)).focused;
+}
+
+// Windows whose visible tab may sleep, with the time each was last used.
+async function idleWindows() {
+  const wins = await chrome.windows.getAll({ windowTypes: ['normal'] });
+  const focused = wins.find((w) => w.focused);
+  let { lastWin } = await chrome.storage.session.get('lastWin');
+  if (focused) await noteFocus(focused.id);
+  else if (lastWin === undefined) await noteFocus((await chrome.windows.getLastFocused()).id);
+  await focusQueue;
+  const { winUsed = {}, ...rest } = await chrome.storage.session.get(['winUsed', 'lastWin']);
+  lastWin = rest.lastWin;
+  // First time we see a window: start its clock now. Forget closed ones.
+  const used = Object.fromEntries(wins.map((w) => [w.id, winUsed[w.id] ?? Date.now()]));
+  await chrome.storage.session.set({ winUsed: used });
+  return new Map(wins
+    .filter((w) => !w.focused && w.id !== lastWin && !w.incognito && w.state !== 'fullscreen')
+    .map((w) => [w.id, used[w.id]]));
 }
 
 async function addToStats(count) {
@@ -65,19 +165,22 @@ async function addToStats(count) {
   await chrome.storage.session.set({ slept: slept + count, lastSleptAt: Date.now() });
 }
 
-// Oldest-first list of loaded tabs that are allowed to sleep.
-async function candidates(s) {
-  const tabs = await chrome.tabs.query({});
-  const loaded = tabs.filter(isLoaded);
+// Least-recently-used-first list of loaded tabs that are allowed to sleep.
+async function candidates(s, { visible = false } = {}) {
+  const idle = visible && s.sleepWindows ? await idleWindows() : new Map();
+  const loaded = (await chrome.tabs.query({})).filter(isLoaded);
+  const lastUsed = (t) => (t.active ? idle.get(t.windowId) : t.lastAccessed) ?? 0;
   const sleepable = loaded
-    .filter((t) => !isProtected(t, s))
-    .sort((a, b) => (a.lastAccessed ?? 0) - (b.lastAccessed ?? 0));
-  return { loaded, sleepable };
+    .filter((t) => !isProtected(t, s) && (!t.active || (idle.has(t.windowId) && !t.pinned)))
+    .sort((a, b) => lastUsed(a) - lastUsed(b));
+  const pastGrace = (t) =>
+    Date.now() - lastUsed(t) >= (t.active ? s.windowIdleMinutes * 60 : s.minIdleSeconds) * 1000;
+  return { loaded, sleepable, pastGrace };
 }
 
 async function enforce({ everything = false } = {}) {
   const s = await getSettings();
-  let { loaded, sleepable } = await candidates(s);
+  const { loaded, sleepable, pastGrace } = await candidates(s);
   let slept = 0;
   const done = new Set();
 
@@ -90,30 +193,32 @@ async function enforce({ everything = false } = {}) {
   // Rule 1: tab limit.
   if (s.maxLoadedTabs > 0) {
     let over = loaded.length - s.maxLoadedTabs;
-    const idleCutoff = Date.now() - s.minIdleSeconds * 1000;
     for (const t of sleepable) {
       if (over <= 0) break;
-      if ((t.lastAccessed ?? 0) > idleCutoff) continue;
+      if (!pastGrace(t)) continue;
       done.add(t.id);
       if (await trySleep(t, s)) { slept++; over--; }
     }
   }
 
-  // Rule 2: memory floor. Ignores idle time: a near-full RAM is the emergency.
-  if (s.memoryFloorGB > 0) {
-    const floor = s.memoryFloorGB * GiB;
+  // Rules 2 and 3: low memory, then emergency.
+  for (const [floorGB, useGrace] of [[s.softFloorGB, true], [s.memoryFloorGB, false]]) {
+    if (!(floorGB > 0)) continue;
+    const floor = floorGB * GiB;
     let { available } = await availableBytes();
-    if (available < floor) {
-      ({ sleepable } = await candidates(s));
-      for (const t of sleepable) {
-        if (available >= floor + HEADROOM) break;
-        if (done.has(t.id)) continue; // already tried (and protected) this round
-        if (await trySleep(t, s)) {
-          slept++;
-          await wait(SETTLE_MS);
-          ({ available } = await availableBytes());
-        }
+    if (available >= floor) continue;
+    const c = await candidates(s, { visible: true });
+    for (const t of c.sleepable) {
+      if (available >= floor + HEADROOM) break;
+      if (done.has(t.id) || (useGrace && !c.pastGrace(t))) continue;
+      done.add(t.id); // one try per round
+      if (await trySleep(t, s)) {
+        slept++;
+        await wait(SETTLE_MS);
+        ({ available } = await availableBytes());
       }
+      // Don't let the gentle pass hold up the emergency one.
+      if (useGrace && available < s.memoryFloorGB * GiB) break;
     }
   }
 
@@ -157,15 +262,36 @@ async function injectIntoOpenTabs() {
     chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ['content.js'] })));
 }
 
-chrome.runtime.onInstalled.addListener(() => { ensureAlarm(); injectIntoOpenTabs(); schedule(); });
+// Google Meet joined the default never-sleep list in 1.1.1; saved lists need it added once.
+async function addMeetOnce() {
+  const { meetAdded, neverSleep } = await chrome.storage.local.get({ meetAdded: false, neverSleep: DEFAULTS.neverSleep });
+  if (meetAdded) return;
+  await chrome.storage.local.set({ meetAdded: true, neverSleep: [...new Set([...neverSleep, 'meet.google.com'])] });
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  ensureAlarm();
+  injectIntoOpenTabs();
+  await addMeetOnce();
+  schedule();
+});
 chrome.runtime.onStartup.addListener(() => { ensureAlarm(); schedule(); });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'tick') run(); });
+chrome.windows.onFocusChanged.addListener((id) => {
+  noteFocus(id);
+  if (id !== chrome.windows.WINDOW_ID_NONE) wakeWindow(id);
+});
 chrome.tabs.onCreated.addListener(() => schedule());
 chrome.tabs.onActivated.addListener(() => schedule());
 chrome.tabs.onUpdated.addListener((_id, change) => { if (change.status === 'complete') schedule(); });
 chrome.storage.onChanged.addListener((_c, area) => { if (area === 'local') schedule(300); });
 
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg?.type === 'wake' && sender.tab) {
+    noteFocus(sender.tab.windowId);
+    wakeWindow(sender.tab.windowId);
+    return;
+  }
   if (msg?.type === 'status') {
     (async () => {
       const s = await getSettings();

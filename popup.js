@@ -2,8 +2,8 @@ import { DEFAULTS } from './defaults.js';
 
 const $ = (id) => document.getElementById(id);
 const GiB = 1024 ** 3;
-const NUMBERS = ['maxLoadedTabs', 'memoryFloorGB', 'minIdleSeconds'];
-const CHECKS = ['protectPinned', 'protectForms'];
+const NUMBERS = ['maxLoadedTabs', 'softFloorGB', 'memoryFloorGB', 'minIdleSeconds', 'windowIdleMinutes'];
+const CHECKS = ['sleepWindows', 'protectPinned', 'protectForms'];
 
 async function refreshStatus() {
   const st = await chrome.runtime.sendMessage({ type: 'status' });

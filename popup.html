@@ -67,12 +67,24 @@
       <input type="number" id="maxLoadedTabs" min="0" step="1">
     </label>
     <label class="row">
-      <div>Keep free RAM above (GB)<small>Sleeps old tabs when it drops below. 0 = off</small></div>
+      <div>Low RAM (GB free)<small>Below this, sleeps old tabs past their grace period. 0 = off</small></div>
+      <input type="number" id="softFloorGB" min="0" step="0.5">
+    </label>
+    <label class="row">
+      <div>Emergency (GB free)<small>Below this, ignores grace periods. 0 = off</small></div>
       <input type="number" id="memoryFloorGB" min="0" step="0.5">
     </label>
     <label class="row">
-      <div>Grace period (seconds)<small>A tab must be unused this long before the tab limit sleeps it</small></div>
+      <div>Tab grace period (seconds)<small>Background tabs unused for less than this are left alone</small></div>
       <input type="number" id="minIdleSeconds" min="0" step="10">
+    </label>
+    <label class="row">
+      <div>Window grace period (minutes)<small>Same, for the visible tab of a window you are not using</small></div>
+      <input type="number" id="windowIdleMinutes" min="0" step="1">
+    </label>
+    <label class="row">
+      <div>Sleep unused windows<small>Their visible tab sleeps too when RAM is low</small></div>
+      <input type="checkbox" id="sleepWindows">
     </label>
   </fieldset>
 

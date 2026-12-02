@@ -6,19 +6,28 @@ reloads when you click it).
 
 ## Rules
 
+Tabs always sleep least recently used first.
+
 - **Max loaded tabs** (default 20): when more web tabs than this are loaded, the
-  least recently used ones sleep, once they've been unused for the grace period (60 s).
-- **Keep free RAM above** (default 2 GB): when the system's available memory drops
-  below this, tabs sleep oldest-first until it's back above (+0.5 GB headroom),
-  regardless of the tab limit or grace period.
+  oldest sleep, once past their grace period.
+- **Low RAM** (default 4 GB free): below this, tabs past their grace period sleep.
+- **Emergency** (default 2 GB free): below this, grace periods are ignored.
+- Grace periods: 5 minutes for background tabs, 10 minutes for the visible tab of a
+  window you aren't using.
+- The two RAM rules stop once memory is 0.5 GB above their limit.
 - Checks run on every tab switch/open/load and every 30 seconds.
 
-Never put to sleep: the visible tab in each window, tabs playing audio, pinned tabs
-(toggle), tabs with text you typed but haven't sent (toggle; search boxes don't
-count), sites on the "never sleep" list, and tabs marked not auto-discardable in
+**Unused windows:** Chromium won't discard a visible tab, so the RAM rules first show a
+tiny stand-in page in that window, then sleep the real tab. The window is never focused.
+Focusing it yourself brings the real tab back (it reloads).
+
+Never put to sleep: the visible tab of the last window you used, fullscreen and private
+windows' visible tabs, tabs playing audio, pinned tabs (toggle; a visible pinned tab
+never sleeps), tabs with text you typed but haven't sent (toggle; search boxes don't
+count), sites on the "never sleep" list (Google Meet by default), and tabs marked not auto-discardable in
 `brave://discards`.
 
-Set either number to 0 to turn that rule off. The popup also has a
+Set a limit to 0 to turn that rule off. The popup also has a
 "Sleep all background tabs now" button.
 
 ## Install
