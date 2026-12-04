@@ -18,8 +18,10 @@ Tabs always sleep least recently used first.
 - Checks run on every tab switch/open/load and every 30 seconds.
 
 **Unused windows:** Chromium won't discard a visible tab, so the RAM rules first show a
-tiny stand-in page in that window, then sleep the real tab. The window is never focused.
-Focusing it yourself brings the real tab back (it reloads).
+tiny stand-in page in that window, then sleep the real tab. This never focuses the window,
+shows a notification, or switches desktops, and it handles at most one window every 5 seconds.
+Click the stand-in page to bring the real tab back (it reloads); just switching to the
+window leaves it asleep.
 
 Never put to sleep: the visible tab of the last window you used, fullscreen and private
 windows' visible tabs, tabs playing audio, pinned tabs (toggle; a visible pinned tab

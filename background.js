@@ -5,7 +5,8 @@
 //  3. Emergency: below `memoryFloorGB`, ignore grace periods.
 // Rules 2 and 3 may also sleep the visible tab of a window you're not using. Chromium
 // won't discard a visible tab, so a tiny stand-in page (sleep.html) is shown in that
-// window first; focusing the window brings the real tab back.
+// window first (one window every few seconds, never pulling focus); clicking the stand-in
+// brings the real tab back. Just switching to the window doesn't.
 // Never sleeps: the visible tab of the last window you used, tabs playing audio, pinned
 // tabs (optional), tabs with typed-but-unsent text (optional), sites on the never list,
 // and tabs marked "not auto-discardable" in brave://discards.
@@ -20,6 +21,26 @@ const SETTLE_MS = 1500; // let freed memory show up before re-measuring
 const SLEEP_PAGE = chrome.runtime.getURL('sleep.html');
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// --- Activity log (diagnostic): each round's decisions, kept in storage.local ---
+const LOG_KEY = 'activityLog';
+const LOG_MAX = 200;
+const NOTES_MAX = 40;
+let round = null;
+const host = (url) => { try { return new URL(url).hostname; } catch { return String(url).slice(0, 40); } };
+function note(o) {
+  if (round && round.notes.length < NOTES_MAX) round.notes.push(o);
+}
+async function saveRound() {
+  if (!round) return;
+  const r = round;
+  round = null;
+  try {
+    const { [LOG_KEY]: log = [] } = await chrome.storage.local.get(LOG_KEY);
+    log.push(r);
+    await chrome.storage.local.set({ [LOG_KEY]: log.slice(-LOG_MAX) });
+  } catch (e) { console.warn('Tab Sleeper log:', e); }
+}
 
 async function getSettings() {
   return chrome.storage.local.get(DEFAULTS);
@@ -51,18 +72,40 @@ async function hasUnsavedText(tabId) {
     target: { tabId, allFrames: true },
     func: () => typeof globalThis.__tabSleeperHasUnsaved === 'function' && globalThis.__tabSleeperHasUnsaved(),
   }).then((results) => results.some((r) => r.result === true), () => false); // restricted page: nothing to protect
-  return Promise.race([probe, wait(PROBE_TIMEOUT_MS).then(() => true)]);
+  return Promise.race([probe, wait(PROBE_TIMEOUT_MS).then(() => 'timeout')]);
 }
 
 async function trySleep(tab, s) {
-  if (s.protectForms && await hasUnsavedText(tab.id)) return false;
+  const n = { win: tab.windowId, tab: tab.id, host: host(tab.url), active: tab.active };
+  note(n);
+  const gapLeft = lastVisibleAt + VISIBLE_GAP_MS - Date.now();
+  if (tab.active && gapLeft > 0) {
+    n.result = 'rate-limited';
+    retryAfterGap = gapLeft + 200;
+    return false;
+  }
+  if (s.protectForms) {
+    const unsent = await hasUnsavedText(tab.id);
+    if (unsent) { n.result = unsent === 'timeout' ? 'probe-timeout' : 'unsent-text'; return false; }
+  }
   try {
     // The list may be seconds old: skip tabs that changed since.
     const now = await chrome.tabs.get(tab.id);
-    if (now.discarded || now.active !== tab.active || now.url !== tab.url || isProtected(now, s)) return false;
-    return now.active ? await sleepVisible(now) : !!(await chrome.tabs.discard(now.id));
-  } catch {
-    return false; // tab closed or already gone
+    if (now.discarded || now.active !== tab.active || now.url !== tab.url || isProtected(now, s)) {
+      n.result = 'changed-or-protected';
+      return false;
+    }
+    if (now.active) {
+      const r = await sleepVisible(now);
+      n.result = r === true ? 'ok' : r;
+      return r === true;
+    }
+    const ok = !!(await chrome.tabs.discard(now.id));
+    n.result = ok ? 'ok' : 'discard-refused';
+    return ok;
+  } catch (e) {
+    n.result = 'error: ' + (e?.message || e); // tab closed or already gone
+    return false;
   }
 }
 
@@ -70,20 +113,38 @@ async function trySleep(tab, s) {
 
 const isStandIn = (t) => (t.url || t.pendingUrl || '').startsWith(SLEEP_PAGE);
 
-// Never focuses the window, so it can't pull the user to another desktop.
+// The stand-in is opened as a background tab and then switched to. Opening it as the
+// active tab makes GNOME on Wayland flag the window ("Brave is ready" notification) and
+// can pull you to its desktop; switching tabs doesn't (checked in a nested GNOME Shell).
+// At most one window per VISIBLE_GAP_MS, so nothing can cascade.
+// Returns true, or a short reason why not.
+const VISIBLE_GAP_MS = 5000;
+let lastVisibleAt = 0;
+let retryAfterGap = 0; // set when a window had to wait; enforce() schedules a run for then
 async function sleepVisible(tab) {
-  if (await inUse(tab.windowId)) return false;
+  if (await inUse(tab.windowId)) return 'in-use-before';
+  lastVisibleAt = Date.now();
   const hash = new URLSearchParams({ url: tab.url, title: tab.title || '' });
   const standIn = await chrome.tabs.create({
-    windowId: tab.windowId, index: tab.index + 1, active: true, url: `${SLEEP_PAGE}#${hash}`,
+    windowId: tab.windowId, index: tab.index + 1, active: false, url: `${SLEEP_PAGE}#${hash}`,
   });
   let ok = false;
+  let why = 'in-use-after-standin';
   try {
-    await wait(300); // let the real tab become hidden
-    if (!(await inUse(tab.windowId))) ok = !!(await chrome.tabs.discard(tab.id));
-  } catch { /* undone below */ }
-  if (!ok || await inUse(tab.windowId)) await wakeWindow(tab.windowId);
-  return ok;
+    await wait(300);
+    if (!(await inUse(tab.windowId))) {
+      await chrome.tabs.update(standIn.id, { active: true });
+      await wait(300); // let the real tab become hidden
+      why = 'discard-refused';
+      if (!(await inUse(tab.windowId))) ok = !!(await chrome.tabs.discard(tab.id));
+      else why = 'in-use-after-standin';
+    }
+  } catch (e) { why = 'discard-error: ' + (e?.message || e); /* undone below */ }
+  if (!ok || await inUse(tab.windowId)) {
+    await wakeWindow(tab.windowId);
+    return ok ? 'woken-right-after' : why;
+  }
+  return true;
 }
 
 // Puts the real tab back in front and removes the stand-in. Works from the stand-in's
@@ -116,6 +177,16 @@ async function doWake(windowId) {
     }
     await chrome.tabs.remove(p.id);
   }
+}
+
+// You switched to another tab in a sleeping window: the stand-in has done its job.
+async function dropStandIns(windowId) {
+  try {
+    const tabs = await chrome.tabs.query({ windowId });
+    if (tabs.some((t) => t.active && isStandIn(t))) return;
+    const extra = tabs.filter(isStandIn).map((t) => t.id);
+    if (extra.length) await chrome.tabs.remove(extra);
+  } catch { /* window or tab already gone */ }
 }
 
 // --- Which window was used when (kept in session storage; the worker can be stopped) ---
@@ -154,6 +225,12 @@ async function idleWindows() {
   // First time we see a window: start its clock now. Forget closed ones.
   const used = Object.fromEntries(wins.map((w) => [w.id, winUsed[w.id] ?? Date.now()]));
   await chrome.storage.session.set({ winUsed: used });
+  if (round) {
+    round.windows = wins.map((w) => ({
+      id: w.id, focused: w.focused, state: w.state, incognito: w.incognito,
+      lastWin: w.id === lastWin, idleS: Math.round((Date.now() - used[w.id]) / 1000),
+    }));
+  }
   return new Map(wins
     .filter((w) => !w.focused && w.id !== lastWin && !w.incognito && w.state !== 'fullscreen')
     .map((w) => [w.id, used[w.id]]));
@@ -175,18 +252,37 @@ async function candidates(s, { visible = false } = {}) {
     .sort((a, b) => lastUsed(a) - lastUsed(b));
   const pastGrace = (t) =>
     Date.now() - lastUsed(t) >= (t.active ? s.windowIdleMinutes * 60 : s.minIdleSeconds) * 1000;
+  if (visible && round) {
+    round.visibleTabs = loaded.filter((t) => t.active).map((t) => ({
+      win: t.windowId, host: host(t.url),
+      why: isProtected(t, s)
+        ? ['protected', t.audible && 'audible', t.autoDiscardable === false && 'not-discardable',
+          t.pinned && 'pinned', onNeverList(t.url, s.neverSleep) && 'never-list'].filter(Boolean).join(' ')
+        : !s.sleepWindows ? 'window-sleep-off'
+        : !idle.has(t.windowId) ? 'window-not-idle'
+        : t.pinned ? 'pinned'
+        : !pastGrace(t) ? 'in-grace'
+        : 'candidate',
+    }));
+  }
   return { loaded, sleepable, pastGrace };
 }
 
 async function enforce({ everything = false } = {}) {
   const s = await getSettings();
+  const mem0 = await availableBytes();
+  round = { t: new Date().toLocaleString('sv'), availGB: +(mem0.available / GiB).toFixed(2), rules: [], notes: [] };
   const { loaded, sleepable, pastGrace } = await candidates(s);
   let slept = 0;
   const done = new Set();
 
+  round.loaded = loaded.length;
   if (everything) {
+    round.rules.push('sleep-all');
     for (const t of sleepable) if (await trySleep(t, s)) slept++;
     await addToStats(slept);
+    round.slept = slept;
+    await saveRound();
     return slept;
   }
 
@@ -207,6 +303,7 @@ async function enforce({ everything = false } = {}) {
     const floor = floorGB * GiB;
     let { available } = await availableBytes();
     if (available >= floor) continue;
+    round.rules.push(useGrace ? 'low-ram' : 'emergency');
     const c = await candidates(s, { visible: true });
     for (const t of c.sleepable) {
       if (available >= floor + HEADROOM) break;
@@ -222,7 +319,11 @@ async function enforce({ everything = false } = {}) {
     }
   }
 
+  if (retryAfterGap) { schedule(retryAfterGap); retryAfterGap = 0; }
   await addToStats(slept);
+  round.slept = slept;
+  round.availGBEnd = +((await availableBytes()).available / GiB).toFixed(2);
+  await saveRound();
   return slept;
 }
 
@@ -238,6 +339,9 @@ async function run() {
       do { again = false; await enforce(); } while (again);
     } catch (e) {
       console.error('Tab Sleeper:', e);
+      if (!round) round = { t: new Date().toLocaleString('sv'), rules: [], notes: [] };
+      round.error = String(e?.stack || e).slice(0, 500);
+      await saveRound();
     } finally {
       running = null;
     }
@@ -277,17 +381,19 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 chrome.runtime.onStartup.addListener(() => { ensureAlarm(); schedule(); });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'tick') run(); });
-chrome.windows.onFocusChanged.addListener((id) => {
-  noteFocus(id);
-  if (id !== chrome.windows.WINDOW_ID_NONE) wakeWindow(id);
-});
+chrome.windows.onFocusChanged.addListener((id) => noteFocus(id));
 chrome.tabs.onCreated.addListener(() => schedule());
-chrome.tabs.onActivated.addListener(() => schedule());
+chrome.tabs.onActivated.addListener(({ windowId }) => {
+  dropStandIns(windowId);
+  schedule();
+});
 chrome.tabs.onUpdated.addListener((_id, change) => { if (change.status === 'complete') schedule(); });
-chrome.storage.onChanged.addListener((_c, area) => { if (area === 'local') schedule(300); });
+chrome.storage.onChanged.addListener((c, area) => {
+  if (area === 'local' && Object.keys(c).some((k) => k !== LOG_KEY)) schedule(300);
+});
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (msg?.type === 'wake' && sender.tab) {
+  if (msg?.type === 'wake' && sender.tab) { // sent only when the stand-in is clicked
     noteFocus(sender.tab.windowId);
     wakeWindow(sender.tab.windowId);
     return;
